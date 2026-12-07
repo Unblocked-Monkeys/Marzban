@@ -249,7 +249,7 @@ def reset_users_data_usage(
     xray.core.restart(startup_config)
     for node_id, node in list(xray.nodes.items()):
         if node.connected:
-            xray.operations.restart_node(node_id, startup_config)
+            xray.operations.restart_node(node_id, startup_config, users_only=True)
     return {"detail": "Users successfully reset."}
 
 

@@ -1,0 +1,9 @@
+# Preserve the verified production Xray and dashboard while updating the controller.
+FROM ghcr.io/unblocked-monkeys/marzban@sha256:74330b5e7625f089fbcda2ea5f3114158d26d239c9bc572a55cd5cd47292f614
+
+COPY config.py /code/config.py
+COPY app/jobs/0_xray_core.py /code/app/jobs/0_xray_core.py
+COPY app/routers/admin.py app/routers/core.py app/routers/user.py /code/app/routers/
+COPY app/xray/config.py app/xray/node.py app/xray/operations.py /code/app/xray/
+
+RUN python -c "import ast, pathlib; files=[pathlib.Path('/code/config.py'), *pathlib.Path('/code/app/jobs').glob('*.py'), *pathlib.Path('/code/app/routers').glob('*.py'), *pathlib.Path('/code/app/xray').glob('*.py')]; [ast.parse(f.read_bytes(), filename=str(f)) for f in files]"

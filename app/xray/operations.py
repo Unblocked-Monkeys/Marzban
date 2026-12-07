@@ -1,4 +1,6 @@
 from functools import lru_cache
+from pathlib import Path
+from threading import Lock, RLock
 from typing import TYPE_CHECKING
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -8,7 +10,9 @@ from app.db import GetDB, crud
 from app.models.node import NodeStatus
 from app.models.user import UserResponse
 from app.utils.concurrency import threaded_function
-from app.xray.node import XRayNode
+from app.xray.config import XRayConfig
+from app.xray.node import ReSTXRayNode, XRayNode
+from config import XRAY_GEO_NODE_CONFIG_DIR
 from xray_api import XRay as XRayAPI
 from xray_api.types.account import Account, XTLSFlows
 
@@ -86,6 +90,8 @@ def add_user(dbuser: "DBUser"):
 
             _add_user_to_inbound(xray.api, inbound_tag, account)  # main core
             for node in list(xray.nodes.values()):
+                if getattr(node, 'live_user_reconcile', False):
+                    continue
                 if node.connected and node.started:
                     _add_user_to_inbound(node.api, inbound_tag, account)
 
@@ -96,6 +102,8 @@ def remove_user(dbuser: "DBUser"):
     for inbound_tag in xray.config.inbounds_by_tag:
         _remove_user_from_inbound(xray.api, inbound_tag, email)
         for node in list(xray.nodes.values()):
+            if getattr(node, 'live_user_reconcile', False):
+                continue
             if node.connected and node.started:
                 _remove_user_from_inbound(node.api, inbound_tag, email)
 
@@ -132,6 +140,8 @@ def update_user(dbuser: "DBUser"):
 
             _alter_inbound_user(xray.api, inbound_tag, account)  # main core
             for node in list(xray.nodes.values()):
+                if getattr(node, 'live_user_reconcile', False):
+                    continue
                 if node.connected and node.started:
                     _alter_inbound_user(node.api, inbound_tag, account)
 
@@ -141,21 +151,26 @@ def update_user(dbuser: "DBUser"):
         # remove disabled inbounds
         _remove_user_from_inbound(xray.api, inbound_tag, email)
         for node in list(xray.nodes.values()):
+            if getattr(node, 'live_user_reconcile', False):
+                continue
             if node.connected and node.started:
                 _remove_user_from_inbound(node.api, inbound_tag, email)
 
 
 def remove_node(node_id: int):
-    if node_id in xray.nodes:
-        try:
-            xray.nodes[node_id].disconnect()
-        except Exception:
-            pass
-        finally:
+    with _node_writer_lock(node_id):
+        if node_id in xray.nodes:
             try:
-                del xray.nodes[node_id]
-            except KeyError:
+                # This is an explicit admin remove/disable operation. Unlike a
+                # transient reconnect, it intentionally closes the remote node.
+                xray.nodes[node_id].disconnect()
+            except Exception:
                 pass
+            finally:
+                try:
+                    del xray.nodes[node_id]
+                except KeyError:
+                    pass
 
 
 def add_node(dbnode: "DBNode"):
@@ -188,85 +203,148 @@ def _change_node_status(node_id: int, status: NodeStatus, message: str = None, v
             db.rollback()
 
 
-global _connecting_nodes
-_connecting_nodes = {}
+_node_writer_locks = {}
+_node_writer_locks_guard = Lock()
+
+
+def _node_writer_lock(node_id):
+    """Return the one control-plane writer for a node.
+
+    The lock covers reconnect and snapshot publication so a health tick cannot
+    publish an older roster while another control operation is enrolling it.
+    RLock also keeps explicit removal safe when it is reached while updating
+    that same node's status.
+    """
+    with _node_writer_locks_guard:
+        return _node_writer_locks.setdefault(node_id, RLock())
+
+
+def _is_snapshot_node(node):
+    return getattr(node, 'live_user_reconcile', False) is True
+
+
+def _geo_node_config(node_id):
+    if not XRAY_GEO_NODE_CONFIG_DIR:
+        raise ValueError("Configure XRAY_GEO_NODE_CONFIG_DIR for managed geographic nodes")
+    path = Path(XRAY_GEO_NODE_CONFIG_DIR) / f"{node_id}.json"
+    config = XRayConfig(path)
+    if not config.inbounds or any(
+        inbound["protocol"] != "vless" or config.get_inbound(inbound["tag"])["settings"]["clients"]
+        for inbound in config.inbounds
+    ):
+        raise ValueError("A geographic node needs dedicated VLESS inbounds without static accounts")
+    return config.include_db_users(geo_vless=True)
+
+
+def _connect_node(node_id, config=None, snapshot_only=False):
+    with _node_writer_lock(node_id):
+        with GetDB() as db:
+            dbnode = crud.get_node_by_id(db, node_id)
+
+        if not dbnode:
+            return
+
+        node = xray.nodes.get(dbnode.id)
+        if node is None:
+            if snapshot_only:
+                return
+            node = add_node(dbnode)
+        elif not _is_snapshot_node(node) and not node.connected:
+            # Legacy nodes retain their previous disconnect/recreate behavior.
+            # A REST node before its first handshake is kept long enough to
+            # learn its capability without an accidental /disconnect.
+            if not (isinstance(node, ReSTXRayNode) and not node.user_sync_known):
+                node = add_node(dbnode)
+
+        try:
+            # /connect is the capability boundary. Snapshot health work never
+            # starts an unhandshaken node, while ordinary enrollment may do so.
+            if isinstance(node, ReSTXRayNode) and not node.connected:
+                if snapshot_only and not node.user_sync_known:
+                    return
+                node.connect()
+
+            if snapshot_only and not _is_snapshot_node(node):
+                return
+
+            if not snapshot_only:
+                _change_node_status(node_id, NodeStatus.connecting)
+                logger.info(f"Connecting to \"{dbnode.name}\" node")
+
+            if _is_snapshot_node(node):
+                # Never reuse the startup/previous-health config for a managed
+                # node: /start is the authoritative full roster publication.
+                config = _geo_node_config(node_id)
+            elif config is None:
+                config = xray.config.include_db_users()
+
+            node.start(config)
+            if not snapshot_only or dbnode.status != NodeStatus.connected:
+                version = node.get_version()
+                _change_node_status(node_id, NodeStatus.connected, version=version)
+                logger.info(f"Connected to \"{dbnode.name}\" node, xray run on v{version}")
+
+        except Exception as e:
+            _change_node_status(node_id, NodeStatus.error, message=str(e))
+            logger.info(f"Unable to connect to \"{dbnode.name}\" node")
 
 
 @threaded_function
 def connect_node(node_id, config=None):
-    global _connecting_nodes
-
-    if _connecting_nodes.get(node_id):
-        return
-
-    with GetDB() as db:
-        dbnode = crud.get_node_by_id(db, node_id)
-
-    if not dbnode:
-        return
-
-    try:
-        node = xray.nodes[dbnode.id]
-        assert node.connected
-    except (KeyError, AssertionError):
-        node = xray.operations.add_node(dbnode)
-
-    try:
-        _connecting_nodes[node_id] = True
-
-        _change_node_status(node_id, NodeStatus.connecting)
-        logger.info(f"Connecting to \"{dbnode.name}\" node")
-
-        if config is None:
-            config = xray.config.include_db_users()
-
-        node.start(config)
-        version = node.get_version()
-        _change_node_status(node_id, NodeStatus.connected, version=version)
-        logger.info(f"Connected to \"{dbnode.name}\" node, xray run on v{version}")
-
-    except Exception as e:
-        _change_node_status(node_id, NodeStatus.error, message=str(e))
-        logger.info(f"Unable to connect to \"{dbnode.name}\" node")
-
-    finally:
-        try:
-            del _connecting_nodes[node_id]
-        except KeyError:
-            pass
+    _connect_node(node_id, config)
 
 
 @threaded_function
-def restart_node(node_id, config=None):
-    with GetDB() as db:
-        dbnode = crud.get_node_by_id(db, node_id)
-
-    if not dbnode:
+def sync_node_users(node_id):
+    """Publish a fresh roster to a node that opted into snapshot sync."""
+    lock = _node_writer_lock(node_id)
+    if not lock.acquire(blocking=False):
         return
-
     try:
-        node = xray.nodes[dbnode.id]
-    except KeyError:
-        node = xray.operations.add_node(dbnode)
+        if _is_snapshot_node(xray.nodes.get(node_id)):
+            _connect_node(node_id, snapshot_only=True)
+    finally:
+        lock.release()
 
-    if not node.connected:
-        return connect_node(node_id, config)
 
-    try:
-        logger.info(f"Restarting Xray core of \"{dbnode.name}\" node")
+@threaded_function
+def restart_node(node_id, config=None, *, users_only=False):
+    with _node_writer_lock(node_id):
+        with GetDB() as db:
+            dbnode = crud.get_node_by_id(db, node_id)
 
-        if config is None:
-            config = xray.config.include_db_users()
+        if not dbnode:
+            return
 
-        node.restart(config)
-        logger.info(f"Xray core of \"{dbnode.name}\" node restarted")
-    except Exception as e:
-        _change_node_status(node_id, NodeStatus.error, message=str(e))
-        logger.info(f"Unable to restart node {node_id}")
         try:
-            node.disconnect()
-        except Exception:
-            pass
+            node = xray.nodes[dbnode.id]
+        except KeyError:
+            node = add_node(dbnode)
+
+        if users_only and _is_snapshot_node(node):
+            return _connect_node(node_id, snapshot_only=True)
+
+        if not _is_snapshot_node(node) and not node.connected:
+            return _connect_node(node_id, config)
+
+        try:
+            logger.info(f"Restarting Xray core of \"{dbnode.name}\" node")
+
+            if _is_snapshot_node(node):
+                config = _geo_node_config(node_id)
+            elif config is None:
+                config = xray.config.include_db_users()
+
+            node.restart(config)
+            logger.info(f"Xray core of \"{dbnode.name}\" node restarted")
+        except Exception as e:
+            _change_node_status(node_id, NodeStatus.error, message=str(e))
+            logger.info(f"Unable to restart node {node_id}")
+            if not _is_snapshot_node(node):
+                try:
+                    node.disconnect()
+                except Exception:
+                    pass
 
 
 __all__ = [
@@ -275,5 +353,6 @@ __all__ = [
     "add_node",
     "remove_node",
     "connect_node",
+    "sync_node_users",
     "restart_node",
 ]

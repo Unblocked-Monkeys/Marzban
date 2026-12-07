@@ -64,6 +64,9 @@ class ReSTXRayNode:
         self.session.cert = (self._certfile.name, self._keyfile.name)
 
         self._session_id = None
+        # None means that this node has not completed a /connect handshake yet.
+        # Only an explicit capability response opts a node into snapshot sync.
+        self._live_user_reconcile = None
         self._rest_api_url = f"https://{self.address.strip('/')}:{self.port}"
 
         self._ssl_context = ssl.create_default_context()
@@ -153,7 +156,19 @@ class ReSTXRayNode:
         self.session.verify = self._node_certfile.name
 
         res = self.make_request("/connect", timeout=3)
+        live_user_reconcile = res.get('user_sync') == 'vless-snapshot-v1'
+        if self.live_user_reconcile and not live_user_reconcile:
+            raise NodeAPIError(409, 'The node no longer supports live VLESS reconciliation')
+        self._live_user_reconcile = live_user_reconcile
         self._session_id = res['session_id']
+
+    @property
+    def live_user_reconcile(self):
+        return self._live_user_reconcile is True
+
+    @property
+    def user_sync_known(self):
+        return self._live_user_reconcile is not None
 
     def disconnect(self):
         self.make_request("/disconnect", timeout=3)
@@ -173,12 +188,18 @@ class ReSTXRayNode:
         try:
             res = self.make_request("/start", timeout=10, config=json_config)
         except NodeAPIError as exc:
-            if exc.detail == 'Xray is started already':
+            if exc.detail == 'Xray is started already' and not self.live_user_reconcile:
                 return self.restart(config)
             else:
                 raise exc
 
         self._started = True
+
+        # Snapshot-capable nodes apply the roster in-place. Their health path
+        # does not use gRPC, so it must not wait for or recreate a gRPC client
+        # on every publication (or fail a healthy /start on that side channel).
+        if self.live_user_reconcile:
+            return res
 
         self._api = XRayAPI(
             address=self.address,
@@ -212,6 +233,8 @@ class ReSTXRayNode:
         res = self.make_request("/restart", timeout=10, config=json_config)
 
         self._started = True
+        if self.live_user_reconcile:
+            return res
 
         self._api = XRayAPI(
             address=self.address,
