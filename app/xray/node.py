@@ -11,12 +11,16 @@ from typing import List
 import grpc
 import requests
 import rpyc
+from rpyc.core.stream import SocketStream
 from requests.adapters import HTTPAdapter
 from requests.packages.urllib3.poolmanager import PoolManager
 from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException, create_connection
 
 from app.xray.config import XRayConfig
 from xray_api import XRay as XRayAPI
+
+
+NODE_TLS_TIMEOUT = 3
 
 
 def string_to_temp_file(content: str):
@@ -151,7 +155,9 @@ class ReSTXRayNode:
         return self._api
 
     def connect(self):
-        self._node_cert = ssl.get_server_certificate((self.address, self.port))
+        self._node_cert = ssl.get_server_certificate(
+            (self.address, self.port), timeout=NODE_TLS_TIMEOUT
+        )
         self._node_certfile = string_to_temp_file(self._node_cert)
         self.session.verify = self._node_certfile.name
 
@@ -358,15 +364,26 @@ class RPyCXRayNode:
         tries = 0
         while True:
             tries += 1
-            self._node_cert = ssl.get_server_certificate((self.address, self.port))
+            self._node_cert = ssl.get_server_certificate(
+                (self.address, self.port), timeout=NODE_TLS_TIMEOUT
+            )
             self._node_certfile = string_to_temp_file(self._node_cert)
-            conn = rpyc.ssl_connect(self.address,
-                                    self.port,
-                                    service=self._service,
-                                    keyfile=self._keyfile.name,
-                                    certfile=self._certfile.name,
-                                    ca_certs=self._node_certfile.name,
-                                    keepalive=True)
+            stream = SocketStream.ssl_connect(
+                self.address,
+                self.port,
+                {
+                    "server_side": False,
+                    "keyfile": self._keyfile.name,
+                    "certfile": self._certfile.name,
+                    "ca_certs": self._node_certfile.name,
+                    "cert_reqs": ssl.CERT_REQUIRED,
+                    "check_hostname": False,
+                },
+                timeout=NODE_TLS_TIMEOUT,
+                attempts=1,
+                keepalive=True,
+            )
+            conn = rpyc.connect_stream(stream, service=self._service)
             try:
                 conn.ping()
                 self.connection = conn

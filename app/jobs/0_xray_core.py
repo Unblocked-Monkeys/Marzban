@@ -23,7 +23,7 @@ def core_health_check():
             # Snapshot-capable nodes own their roster through /start. The
             # reconcile call is deliberately independent of gRPC health, which
             # must not trigger a remote /restart for this transport.
-            xray.operations.sync_node_users(node_id)
+            xray.operations.schedule_health_node_operation(node_id, "sync")
             continue
 
         if node.connected:
@@ -33,12 +33,12 @@ def core_health_check():
             except (ConnectionError, xray_exc.XrayError, AssertionError):
                 if not config:
                     config = xray.config.include_db_users()
-                xray.operations.restart_node(node_id, config)
+                xray.operations.schedule_health_node_operation(node_id, "restart", config)
 
         if not node.connected:
             if not config:
                 config = xray.config.include_db_users()
-            xray.operations.connect_node(node_id, config)
+            xray.operations.schedule_health_node_operation(node_id, "connect", config)
 
 
 @app.on_event("startup")
