@@ -4,10 +4,11 @@ import json
 from collections import defaultdict
 from copy import deepcopy
 from pathlib import PosixPath
+from time import time
 from typing import Union
 
 import commentjson
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 from app.db import GetDB
 from app.db import models as db_models
@@ -358,7 +359,7 @@ class XRayConfig(dict):
     def copy(self):
         return deepcopy(self)
 
-    def include_db_users(self) -> XRayConfig:
+    def include_db_users(self, *, geo_vless: bool = False) -> XRayConfig:
         config = self.copy()
 
         with GetDB() as db:
@@ -381,6 +382,17 @@ class XRayConfig(dict):
                 db_models.User.username,
                 db_models.Proxy.settings,
             )
+            if geo_vless:
+                query = (
+                    query.add_columns(db_models.User.expire.label("access_expiry"))
+                    .filter(
+                        func.lower(db_models.Proxy.type) == "vless",
+                        db_models.User.status == UserStatus.active,
+                        or_(db_models.User.data_limit.is_(None), db_models.User.data_limit == 0),
+                        or_(db_models.User.expire.is_(None), db_models.User.expire == 0, db_models.User.expire > int(time())),
+                    )
+                    .group_by(db_models.User.expire)
+                )
             result = query.all()
 
             grouped_data = defaultdict(list)
@@ -390,6 +402,7 @@ class XRayConfig(dict):
                     row.id,
                     row.username,
                     row.settings,
+                    row.access_expiry if geo_vless else None,
                     [i for i in row.excluded_inbound_tags.split(',') if i] if row.excluded_inbound_tags else None
                 ))
 
@@ -403,15 +416,24 @@ class XRayConfig(dict):
                     clients = config.get_inbound(inbound['tag'])['settings']['clients']
 
                     for row in rows:
-                        user_id, username, settings, excluded_inbound_tags = row
+                        user_id, username, settings, expiry, excluded_inbound_tags = row
 
-                        if excluded_inbound_tags and inbound['tag'] in excluded_inbound_tags:
+                        if excluded_inbound_tags and (
+                            inbound['tag'] in excluded_inbound_tags or (geo_vless and "VLESS_RAW" in excluded_inbound_tags)
+                        ):
                             continue
 
-                        client = {
-                            "email": f"{user_id}.{username}",
-                            **settings
-                        }
+                        email = f"{user_id}.{username}"
+                        if geo_vless:
+                            client = {"email": email, "id": settings["id"]}
+                            if inbound.get("network") in ("tcp", "raw") and inbound.get("tls") == "tls":
+                                client["flow"] = "xtls-rprx-vision"
+                            if expiry:
+                                client["access_expiry"] = expiry
+                            clients.append(client)
+                            continue
+
+                        client = {"email": email, **settings}
 
                         # XTLS currently only supports transmission methods of TCP and mKCP
                         if client.get('flow') and (

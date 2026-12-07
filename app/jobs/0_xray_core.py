@@ -19,6 +19,13 @@ def core_health_check():
 
     # nodes' core
     for node_id, node in list(xray.nodes.items()):
+        if getattr(node, 'live_user_reconcile', False):
+            # Snapshot-capable nodes own their roster through /start. The
+            # reconcile call is deliberately independent of gRPC health, which
+            # must not trigger a remote /restart for this transport.
+            xray.operations.sync_node_users(node_id)
+            continue
+
         if node.connected:
             try:
                 assert node.started
@@ -72,6 +79,10 @@ def app_shutdown():
 
     logger.info("Stopping nodes Xray core")
     for node in list(xray.nodes.values()):
+        if getattr(node, 'live_user_reconcile', False):
+            # /disconnect is an explicit remote stop. A panel shutdown only
+            # releases controller state for snapshot-capable nodes.
+            continue
         try:
             node.disconnect()
         except Exception:

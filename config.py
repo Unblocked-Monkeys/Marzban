@@ -26,6 +26,7 @@ VITE_BASE_API = f"http://127.0.0.1:{UVICORN_PORT}/api/" \
     else config("VITE_BASE_API", default="/api/")
 
 XRAY_JSON = config("XRAY_JSON", default="./xray_config.json")
+XRAY_GEO_NODE_CONFIG_DIR = config("XRAY_GEO_NODE_CONFIG_DIR", default="")
 XRAY_FALLBACKS_INBOUND_TAG = config("XRAY_FALLBACKS_INBOUND_TAG", cast=str, default="") or config(
     "XRAY_FALLBACK_INBOUND_TAG", cast=str, default=""
 )
