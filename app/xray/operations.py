@@ -1,6 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Lock, RLock, Thread
 from typing import TYPE_CHECKING
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -205,6 +205,8 @@ def _change_node_status(node_id: int, status: NodeStatus, message: str = None, v
 
 _node_writer_locks = {}
 _node_writer_locks_guard = Lock()
+_health_node_operations = set()
+_health_node_operations_guard = Lock()
 
 
 def _node_writer_lock(node_id):
@@ -217,6 +219,60 @@ def _node_writer_lock(node_id):
     """
     with _node_writer_locks_guard:
         return _node_writer_locks.setdefault(node_id, RLock())
+
+
+def _finish_health_node_operation(node_id):
+    with _health_node_operations_guard:
+        _health_node_operations.discard(node_id)
+
+
+def _run_health_node_operation(node_id, operation, config):
+    """Run one health operation without queueing behind a control-plane writer."""
+    lock = _node_writer_lock(node_id)
+    try:
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            node = xray.nodes.get(node_id)
+            if node is None:
+                # The node may have been removed after the health scan.
+                return
+            if operation == "connect":
+                _connect_node(node_id, config)
+            elif operation == "restart":
+                _restart_node(node_id, config)
+            elif operation == "sync" and _is_snapshot_node(node):
+                _connect_node(node_id, snapshot_only=True)
+        finally:
+            lock.release()
+    finally:
+        _finish_health_node_operation(node_id)
+
+
+def schedule_health_node_operation(node_id, operation, config=None):
+    """Start at most one best-effort health operation per node.
+
+    Health checks must not create a growing queue when a node cannot be
+    reached or an administrator is already reconnecting it. Explicit admin
+    operations continue to use their own blocking control-plane writer.
+    """
+    with _health_node_operations_guard:
+        if node_id in _health_node_operations:
+            return False
+        _health_node_operations.add(node_id)
+
+    try:
+        thread = Thread(
+            target=_run_health_node_operation,
+            args=(node_id, operation, config),
+            daemon=True,
+        )
+        thread.start()
+    except RuntimeError:
+        _finish_health_node_operation(node_id)
+        logger.warning("Cannot schedule health operation for node %s", node_id)
+        return False
+    return True
 
 
 def _is_snapshot_node(node):
@@ -309,6 +365,10 @@ def sync_node_users(node_id):
 
 @threaded_function
 def restart_node(node_id, config=None, *, users_only=False):
+    _restart_node(node_id, config, users_only=users_only)
+
+
+def _restart_node(node_id, config=None, *, users_only=False):
     with _node_writer_lock(node_id):
         with GetDB() as db:
             dbnode = crud.get_node_by_id(db, node_id)
