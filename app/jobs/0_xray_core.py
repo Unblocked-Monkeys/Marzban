@@ -4,6 +4,7 @@ import traceback
 from app import app, logger, scheduler, xray
 from app.db import GetDB, crud
 from app.models.node import NodeStatus
+from app.xray.node import ReSTXRayNode
 from config import JOB_CORE_HEALTH_CHECK_INTERVAL
 from xray_api import exc as xray_exc
 
@@ -24,6 +25,10 @@ def core_health_check():
             # reconcile call is deliberately independent of gRPC health, which
             # must not trigger a remote /restart for this transport.
             xray.operations.schedule_health_node_operation(node_id, "sync")
+            continue
+
+        if isinstance(node, ReSTXRayNode):
+            xray.operations.schedule_health_node_operation(node_id, "check")
             continue
 
         if node.connected:

@@ -11,7 +11,7 @@ from app.models.node import NodeStatus
 from app.models.user import UserResponse
 from app.utils.concurrency import threaded_function
 from app.xray.config import XRayConfig
-from app.xray.node import ReSTXRayNode, XRayNode
+from app.xray.node import NodeAPIError, ReSTXRayNode, XRayNode
 from config import XRAY_GEO_NODE_CONFIG_DIR
 from xray_api import XRay as XRayAPI
 from xray_api.types.account import Account, XTLSFlows
@@ -207,6 +207,7 @@ _node_writer_locks = {}
 _node_writer_locks_guard = Lock()
 _health_node_operations = set()
 _health_node_operations_guard = Lock()
+_HEALTH_FAILURE_LIMIT = 3
 
 
 def _node_writer_lock(node_id):
@@ -226,6 +227,26 @@ def _finish_health_node_operation(node_id):
         _health_node_operations.discard(node_id)
 
 
+def _check_rest_node(node_id, node):
+    """Run under the node writer lock. A timeout is not a stopped process."""
+    try:
+        state = node.probe_legacy_core()
+        if state is None:
+            _connect_node(node_id)
+            return
+        node.api.get_sys_stats(timeout=2)
+    except (NodeAPIError, OSError, xray.exc.XrayError) as exc:
+        node.health_failures += 1
+        if node.health_failures in (1, _HEALTH_FAILURE_LIMIT):
+            logger.warning("Node %s control check failed (%s), preserving Xray", node_id, type(exc).__name__)
+        if node.health_failures == _HEALTH_FAILURE_LIMIT:
+            _change_node_status(node_id, NodeStatus.error, message="Control check unavailable")
+        return
+    if node.health_failures >= _HEALTH_FAILURE_LIMIT:
+        _change_node_status(node_id, NodeStatus.connected, version=state.get("core_version"))
+    node.health_failures = 0
+
+
 def _run_health_node_operation(node_id, operation, config):
     """Run one health operation without queueing behind a control-plane writer."""
     lock = _node_writer_lock(node_id)
@@ -237,7 +258,9 @@ def _run_health_node_operation(node_id, operation, config):
             if node is None:
                 # The node may have been removed after the health scan.
                 return
-            if operation == "connect":
+            if operation == "check" and isinstance(node, ReSTXRayNode) and not _is_snapshot_node(node):
+                _check_rest_node(node_id, node)
+            elif operation == "connect":
                 _connect_node(node_id, config)
             elif operation == "restart":
                 _restart_node(node_id, config)
@@ -334,13 +357,24 @@ def _connect_node(node_id, config=None, snapshot_only=False):
             elif config is None:
                 config = xray.config.include_db_users()
 
-            node.start(config)
+            response = node.start(config)
             if not snapshot_only or dbnode.status != NodeStatus.connected:
-                version = node.get_version()
+                # The REST acknowledgement already contains the version. An
+                # extra request used to mark a healthy core failed on timeout.
+                version = response.get("core_version") if isinstance(response, dict) else None
+                version = version or node.get_version()
                 _change_node_status(node_id, NodeStatus.connected, version=version)
+                if isinstance(node, ReSTXRayNode):
+                    node.health_failures = 0
                 logger.info(f"Connected to \"{dbnode.name}\" node, xray run on v{version}")
 
         except Exception as e:
+            if isinstance(node, ReSTXRayNode) and not _is_snapshot_node(node) and (
+                isinstance(e, OSError) or (isinstance(e, NodeAPIError) and e.status_code == 0)
+            ):
+                # If the acknowledgement was lost, verify both APIs on the
+                # next check before clearing the error, without a second start.
+                node.health_failures = _HEALTH_FAILURE_LIMIT
             _change_node_status(node_id, NodeStatus.error, message=str(e))
             logger.info(f"Unable to connect to \"{dbnode.name}\" node")
 

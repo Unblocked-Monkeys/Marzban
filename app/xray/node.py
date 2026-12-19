@@ -68,6 +68,7 @@ class ReSTXRayNode:
         self.session.cert = (self._certfile.name, self._keyfile.name)
 
         self._session_id = None
+        self.health_failures = 0
         # None means that this node has not completed a /connect handshake yet.
         # Only an explicit capability response opts a node into snapshot sync.
         self._live_user_reconcile = None
@@ -118,7 +119,8 @@ class ReSTXRayNode:
         if res.status_code == 200:
             return data
         else:
-            exc = NodeAPIError(res.status_code, data['detail'])
+            detail = data.get('detail') if isinstance(data, dict) else None
+            exc = NodeAPIError(res.status_code, detail)
             raise exc
 
     @property
@@ -135,6 +137,25 @@ class ReSTXRayNode:
     def started(self):
         res = self.make_request("/", timeout=3)
         return res.get('started', False)
+
+    def probe_legacy_core(self):
+        """Return the running core's status. Unknown health must not cause /connect."""
+        if not self._session_id:
+            return None
+        try:
+            self.make_request("/ping", timeout=3)
+        except NodeAPIError as exc:
+            if exc.status_code == 403 and exc.detail == "Session ID mismatch.":
+                return None
+            raise
+        state = self.make_request("/", timeout=3)
+        if not isinstance(state, dict) or not isinstance(state.get("started"), bool):
+            raise NodeAPIError(502, "Missing node process state")
+        if not state["started"]:
+            return None
+        # A previous /start response may have timed out after starting Xray.
+        self._started = True
+        return state
 
     @property
     def api(self):
