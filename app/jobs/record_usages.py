@@ -9,9 +9,10 @@ from sqlalchemy import and_, bindparam, insert, select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Insert
 
-from app import scheduler, xray
+from app import logger, scheduler, xray
 from app.db import GetDB
 from app.db.models import Admin, NodeUsage, NodeUserUsage, System, User
+from app.xray.node import NodeAPIError
 from config import (
     DISABLE_RECORDING_NODE_USAGE,
     JOB_RECORD_NODE_USAGES_INTERVAL,
@@ -127,14 +128,25 @@ def get_outbounds_stats(api: XRayAPI):
         return []
 
 
+def _usage_nodes():
+    for node_id, node in list(xray.nodes.items()):
+        try:
+            if not node.connected or not node.started:
+                continue
+            api = node.api
+        except (NodeAPIError, OSError, EOFError, xray_exc.XrayError) as exc:
+            logger.warning("Skipping usage read for node %s (%s)", node_id, type(exc).__name__)
+            continue
+        yield node_id, api, node.usage_coefficient
+
+
 def record_user_usages():
     api_instances = {None: xray.api}
     usage_coefficient = {None: 1}  # default usage coefficient for the main api instance
 
-    for node_id, node in list(xray.nodes.items()):
-        if node.connected and node.started:
-            api_instances[node_id] = node.api
-            usage_coefficient[node_id] = node.usage_coefficient  # fetch the usage coefficient
+    for node_id, api, coefficient in _usage_nodes():
+        api_instances[node_id] = api
+        usage_coefficient[node_id] = coefficient
 
     with ThreadPoolExecutor(max_workers=10) as executor:
         futures = {node_id: executor.submit(get_users_stats, api) for node_id, api in api_instances.items()}
@@ -185,9 +197,8 @@ def record_user_usages():
 
 def record_node_usages():
     api_instances = {None: xray.api}
-    for node_id, node in list(xray.nodes.items()):
-        if node.connected and node.started:
-            api_instances[node_id] = node.api
+    for node_id, api, _ in _usage_nodes():
+        api_instances[node_id] = api
 
     with ThreadPoolExecutor(max_workers=10) as executor:
         futures = {node_id: executor.submit(get_outbounds_stats, api) for node_id, api in api_instances.items()}
