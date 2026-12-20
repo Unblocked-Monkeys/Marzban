@@ -1,4 +1,3 @@
-import { joinPaths } from "@remix-run/router";
 
 import fa from "date-fns/locale/fa-IR";
 import ru from "date-fns/locale/ru";
@@ -36,10 +35,7 @@ i18n
                 caches: ["localStorage", "sessionStorage", "cookie"],
             },
             backend: {
-                loadPath: joinPaths([
-                    import.meta.env.BASE_URL,
-                    `statics/locales/{{lng}}.json`,
-                ]),
+                loadPath: import.meta.env.BASE_URL.replace(/\/+$/, "") + "/statics/locales/{{lng}}.json",
             },
         },
         function (err, t) {

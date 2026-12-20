@@ -1,5 +1,14 @@
-# Preserve the verified production Xray and dashboard while updating the controller.
+# Keep the production Xray binary while refreshing the controller and dashboard.
 FROM ghcr.io/unblocked-monkeys/marzban@sha256:74330b5e7625f089fbcda2ea5f3114158d26d239c9bc572a55cd5cd47292f614
+
+COPY requirements.txt /code/requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade pip==26.3.1 \
+    && python -m pip install --no-cache-dir -r /code/requirements.txt \
+    && python -m pip check
+
+# Replace the embedded dashboard so outdated assets cannot be served by filename.
+RUN rm -rf /code/app/dashboard/build
+COPY app/dashboard/build/ /code/app/dashboard/build/
 
 COPY config.py /code/config.py
 COPY app/jobs/0_xray_core.py app/jobs/record_usages.py /code/app/jobs/

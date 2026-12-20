@@ -27,7 +27,6 @@ import {
   ArrowsPointingOutIcon,
   Cog6ToothIcon,
 } from "@heroicons/react/24/outline";
-import { joinPaths } from "@remix-run/router";
 import classNames from "classnames";
 import { useCoreSettings } from "contexts/CoreSettingsContext";
 import { useDashboard } from "contexts/DashboardContext";
@@ -92,10 +91,8 @@ const getWebsocketUrl = (nodeID: string) => {
 
     return (
       (baseURL.protocol === "https:" ? "wss://" : "ws://") +
-      joinPaths([
-        baseURL.host + baseURL.pathname,
-        !nodeID ? "/core/logs" : `/node/${nodeID}/logs`,
-      ]) +
+      baseURL.host + baseURL.pathname.replace(/\/+$/, "") +
+      (!nodeID ? "/core/logs" : `/node/${nodeID}/logs`) +
       "?interval=1&token=" +
       getAuthToken()
     );
