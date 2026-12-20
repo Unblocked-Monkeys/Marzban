@@ -85,8 +85,8 @@ const UserUsageIcon = chakra(ChartPieIcon, {
 
 export type UserDialogProps = {};
 
-export type FormType = Pick<UserCreate, keyof UserCreate> & {
-  selected_proxies: ProxyKeys;
+export type FormType = z.input<typeof schema> & {
+  on_hold_expire_duration: number | null;
 };
 
 const formatUser = (user: User): FormType => {
@@ -145,7 +145,7 @@ const mergeProxies = (
 
 const baseSchema = {
   username: z.string().min(1, { message: "Required" }),
-  selected_proxies: z.array(z.string()).refine((value) => value.length > 0, {
+  selected_proxies: z.array(z.enum(["vmess", "vless", "trojan", "shadowsocks"])).refine((value) => value.length > 0, {
     message: "userDialog.selectOneProtocol",
   }),
   note: z.string().nullable(),
@@ -174,7 +174,7 @@ const baseSchema = {
       return 0;
     }),
   expire: z.number().nullable(),
-  data_limit_reset_strategy: z.string(),
+  data_limit_reset_strategy: z.enum(["no_reset", "day", "week", "month", "year"]),
   inbounds: z.record(z.string(), z.array(z.string())).transform((ins) => {
     Object.keys(ins).forEach((protocol) => {
       if (Array.isArray(ins[protocol]) && !ins[protocol]?.length)
@@ -238,7 +238,7 @@ export const UserDialog: FC<UserDialogProps> = () => {
     setUsageVisible((current) => !current);
   };
 
-  const form = useForm<FormType>({
+  const form = useForm<z.input<typeof schema>, unknown, z.output<typeof schema>>({
     defaultValues: getDefaultValues(),
     resolver: zodResolver(schema),
   });
@@ -284,7 +284,7 @@ export const UserDialog: FC<UserDialogProps> = () => {
     }
   }, [editingUser]);
 
-  const submit = (values: FormType) => {
+  const submit = (values: z.output<typeof schema>) => {
     setLoading(true);
     const methods = { edited: editUser, created: createUser };
     const method = isEditing ? "edited" : "created";
@@ -540,7 +540,7 @@ export const UserDialog: FC<UserDialogProps> = () => {
                         />
                       </FormControl>
                       <Collapse
-                        in={!!(dataLimit && dataLimit > 0)}
+                        in={!!(Number(dataLimit) > 0)}
                         animateOpacity
                         style={{ width: "100%" }}
                       >
@@ -594,7 +594,7 @@ export const UserDialog: FC<UserDialogProps> = () => {
                           <Controller
                             control={form.control}
                             name="on_hold_expire_duration"
-                            render={({ field }) => {
+                            render={({ field, fieldState }) => {
                               return (
                                 <Input
                                   endAdornment="Days"
@@ -610,10 +610,7 @@ export const UserDialog: FC<UserDialogProps> = () => {
                                     });
                                   }}
                                   disabled={disabled}
-                                  error={
-                                    form.formState.errors
-                                      .on_hold_expire_duration?.message
-                                  }
+                                  error={fieldState.error?.message}
                                   value={field.value ? String(field.value) : ""}
                                 />
                               );

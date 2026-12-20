@@ -182,7 +182,7 @@ const AccordionInbound: FC<AccordionInboundType> = ({
     .flat()
     .filter((inbound) => inbound.tag === hostKey)[0];
 
-  const form = useFormContext<z.infer<typeof hostsSchema>>();
+  const form = useFormContext<z.input<typeof hostsSchema>, unknown, z.output<typeof hostsSchema>>();
   const {
     fields: hosts,
     append: addHost,
@@ -1209,7 +1209,7 @@ export const HostsDialog: FC = () => {
   useEffect(() => {
     if (isEditingHosts) fetchHosts();
   }, [isEditingHosts]);
-  const form = useForm<z.infer<typeof hostsSchema>>({
+  const form = useForm<z.input<typeof hostsSchema>, unknown, z.output<typeof hostsSchema>>({
     resolver: zodResolver(hostsSchema),
   });
 

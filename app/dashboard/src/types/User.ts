@@ -44,7 +44,7 @@ export type User = {
   lifetime_used_traffic: number;
   username: string;
   used_traffic: number;
-  status: Status;
+  status: Exclude<Status, "error" | "connecting" | "connected">;
   links: string[];
   subscription_url: string;
   inbounds: UserInbounds;
@@ -59,11 +59,9 @@ export type UserCreate = Pick<
   | "expire"
   | "data_limit"
   | "data_limit_reset_strategy"
-  | "on_hold_expire_duration"
   | "username"
   | "status"
-  | "note"
->;
+> & { note: string | null; on_hold_expire_duration?: number | null };
 
 export type UserApi = {
   discord_webook: string;

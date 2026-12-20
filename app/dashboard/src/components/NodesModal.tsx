@@ -46,6 +46,7 @@ import {
   useNodesQuery,
 } from "contexts/NodesContext";
 import { FC, ReactNode, useState } from "react";
+import type { z } from "zod";
 import { Controller, useForm, UseFormReturn } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import {
@@ -105,7 +106,7 @@ const NodeAccordion: FC<AccordionInboundType> = ({ toggleAccordion, node }) => {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const toast = useToast();
-  const form = useForm<NodeType>({
+  const form = useForm<z.input<typeof NodeSchema>, unknown, NodeType>({
     defaultValues: node,
     resolver: zodResolver(NodeSchema),
   });
@@ -245,7 +246,7 @@ const AddNodeForm: FC<AddNodeFormType> = ({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { addNode } = useNodes();
-  const form = useForm<NodeType>({
+  const form = useForm<z.input<typeof NodeSchema>, unknown, NodeType>({
     resolver: zodResolver(NodeSchema),
     defaultValues: {
       ...getNodeDefaultValues(),
@@ -306,7 +307,7 @@ const AddNodeForm: FC<AddNodeFormType> = ({
 };
 
 type NodeFormType = FC<{
-  form: UseFormReturn<NodeType>;
+  form: UseFormReturn<z.input<typeof NodeSchema>, unknown, NodeType>;
   mutate: UseMutateFunction<unknown, unknown, any>;
   isLoading: boolean;
   submitBtnText: string;
