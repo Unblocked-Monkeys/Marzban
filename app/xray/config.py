@@ -426,8 +426,16 @@ class XRayConfig(dict):
                         email = f"{user_id}.{username}"
                         if geo_vless:
                             client = {"email": email, "id": settings["id"]}
-                            if inbound.get("network") in ("tcp", "raw") and inbound.get("tls") == "tls":
-                                client["flow"] = "xtls-rprx-vision"
+                            if inbound.get("network") in ("tcp", "raw"):
+                                # A metered clone of the original RAW listener serves
+                                # cached profiles. Other REALITY feeds omit flow.
+                                if inbound.get("tls") == "tls" or (
+                                    inbound["tag"] == "VLESS_RAW"
+                                    and inbound.get("tls") == "reality"
+                                    and inbound.get("header_type") != "http"
+                                    and settings.get("flow") == "xtls-rprx-vision"
+                                ):
+                                    client["flow"] = "xtls-rprx-vision"
                             if expiry:
                                 client["access_expiry"] = expiry
                             clients.append(client)
